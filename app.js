@@ -18,12 +18,532 @@ let academyAdmins = [];
 let coachSalaries = [];
 let closedAccountMonths = [];
 
-async function initData() {
+// ================= OFFLINE-FIRST SAAS SYNC ENGINE =================
+
+const OFFLINE_DB_NAME = 'mufc_academy_offline_db';
+const OFFLINE_DB_VERSION = 1;
+const SNAPSHOT_STORE = 'cache';
+const SNAPSHOT_KEY = 'appDataSnapshot';
+const OUTBOX_STORE = 'outbox';
+
+let offlineDbPromise = null;
+let pendingOpsQueue = [];
+let pendingFeeInputs = {};
+let syncEpoch = 0;
+let inFlightDirectSaves = 0;
+let isFlushingOutbox = false;
+let lastSyncState = navigator.onLine ? 'synced' : 'offline';
+let initDataDone = false;
+
+function generateSyncOpId() {
+    return 'op_' + Date.now() + '_' + Math.random().toString(36).slice(2, 9);
+}
+
+function openOfflineDb() {
+    if (offlineDbPromise) return offlineDbPromise;
+    if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+    offlineDbPromise = new Promise((resolve) => {
+        try {
+            const req = indexedDB.open(OFFLINE_DB_NAME, OFFLINE_DB_VERSION);
+            req.onupgradeneeded = (e) => {
+                const db = e.target.result;
+                if (!db.objectStoreNames.contains(SNAPSHOT_STORE)) {
+                    db.createObjectStore(SNAPSHOT_STORE);
+                }
+                if (!db.objectStoreNames.contains(OUTBOX_STORE)) {
+                    db.createObjectStore(OUTBOX_STORE, { keyPath: 'opId' });
+                }
+            };
+            req.onsuccess = () => resolve(req.result);
+            req.onerror = () => resolve(null);
+        } catch (err) {
+            resolve(null);
+        }
+    });
+    return offlineDbPromise;
+}
+
+async function idbGetSnapshot() {
+    const db = await openOfflineDb();
+    if (!db) return null;
+    return new Promise((resolve) => {
+        try {
+            const tx = db.transaction(SNAPSHOT_STORE, 'readonly');
+            const req = tx.objectStore(SNAPSHOT_STORE).get(SNAPSHOT_KEY);
+            req.onsuccess = () => resolve(req.result || null);
+            req.onerror = () => resolve(null);
+        } catch (err) {
+            resolve(null);
+        }
+    });
+}
+
+async function saveLocalSnapshot() {
+    const db = await openOfflineDb();
+    if (!db) return;
+    const snapshot = {
+        players, pendingUsers, messages, matches, practiceSession,
+        attendance, academyStudents, academyAttendance, academyPayments,
+        coaches, academyAccounts, academyAdmins, coachSalaries, closedAccountMonths,
+        cachedAt: Date.now()
+    };
+    return new Promise((resolve) => {
+        try {
+            const tx = db.transaction(SNAPSHOT_STORE, 'readwrite');
+            tx.objectStore(SNAPSHOT_STORE).put(snapshot, SNAPSHOT_KEY);
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => resolve();
+        } catch (err) {
+            resolve();
+        }
+    });
+}
+
+async function idbGetAllOutbox() {
+    const db = await openOfflineDb();
+    if (!db) return [];
+    return new Promise((resolve) => {
+        try {
+            const tx = db.transaction(OUTBOX_STORE, 'readonly');
+            const req = tx.objectStore(OUTBOX_STORE).getAll();
+            req.onsuccess = () => {
+                const items = Array.isArray(req.result) ? req.result : [];
+                items.sort((a, b) => (a.seq || 0) - (b.seq || 0));
+                resolve(items);
+            };
+            req.onerror = () => resolve([]);
+        } catch (err) {
+            resolve([]);
+        }
+    });
+}
+
+async function idbPutOutboxOp(op) {
+    const db = await openOfflineDb();
+    if (!db) return;
+    return new Promise((resolve) => {
+        try {
+            const tx = db.transaction(OUTBOX_STORE, 'readwrite');
+            tx.objectStore(OUTBOX_STORE).put(op);
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => resolve();
+        } catch (err) {
+            resolve();
+        }
+    });
+}
+
+async function idbDeleteOutboxOp(opId) {
+    const db = await openOfflineDb();
+    if (!db) return;
+    return new Promise((resolve) => {
+        try {
+            const tx = db.transaction(OUTBOX_STORE, 'readwrite');
+            tx.objectStore(OUTBOX_STORE).delete(opId);
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => resolve();
+        } catch (err) {
+            resolve();
+        }
+    });
+}
+
+function updateSyncBadgeUI(overrideState) {
+    const badge = document.getElementById('sync-status-badge');
+    const textEl = document.getElementById('sync-status-text');
+    if (!badge || !textEl) return;
+
+    const count = pendingOpsQueue.length;
+    let state = overrideState;
+    if (!state) {
+        if (!navigator.onLine) {
+            state = 'offline';
+        } else if (isFlushingOutbox || inFlightDirectSaves > 0) {
+            state = 'syncing';
+        } else if (count > 0) {
+            state = lastSyncState === 'offline' ? 'offline' : 'pending';
+        } else {
+            state = 'synced';
+        }
+    }
+    lastSyncState = state;
+
+    badge.classList.remove('sync-synced', 'sync-syncing', 'sync-pending', 'sync-offline');
+    if (state === 'syncing') {
+        badge.classList.add('sync-syncing');
+        textEl.innerText = count > 0 ? `Syncing (${count})` : 'Syncing...';
+        badge.title = 'Saving changes to cloud database...';
+    } else if (state === 'offline') {
+        badge.classList.add('sync-offline');
+        textEl.innerText = count > 0 ? `Offline (${count} saved)` : 'Offline';
+        badge.title = count > 0
+            ? `${count} change(s) saved locally. Will auto-sync when internet returns.`
+            : 'No internet connection. Changes will save locally.';
+    } else if (state === 'pending') {
+        badge.classList.add('sync-pending');
+        textEl.innerText = `Pending (${count})`;
+        badge.title = `${count} change(s) waiting to sync. Click to retry now.`;
+    } else {
+        badge.classList.add('sync-synced');
+        textEl.innerText = 'Synced';
+        badge.title = 'All changes synced with cloud database. Click to refresh.';
+    }
+}
+
+function applyDataToGlobals(data) {
+    if (!data) return;
+    if (data.players && data.players.length) players = data.players;
+    if (data.pendingUsers) pendingUsers = data.pendingUsers;
+    if (data.messages && data.messages.length) messages = data.messages;
+    if (data.matches && data.matches.length) matches = data.matches;
+    if (data.practiceSession && data.practiceSession.id) practiceSession = data.practiceSession;
+    if (data.attendance && data.attendance.length) attendance = data.attendance;
+    if (data.academyStudents) {
+        academyStudents = data.academyStudents;
+        if (typeof refreshAllStudentAges === 'function') refreshAllStudentAges();
+    }
+    if (data.academyAttendance) academyAttendance = data.academyAttendance;
+    if (data.academyPayments) academyPayments = data.academyPayments;
+    if (data.coaches) coaches = data.coaches;
+    if (data.academyAccounts) academyAccounts = data.academyAccounts;
+    if (data.academyAdmins && data.academyAdmins.length) academyAdmins = data.academyAdmins;
+    if (data.coachSalaries) coachSalaries = data.coachSalaries;
+    if (data.closedAccountMonths) closedAccountMonths = data.closedAccountMonths;
+}
+
+function applyQueuedOpLocally(op) {
+    if (!op || !op.payload) return;
+    const p = op.payload;
+    switch (op.action) {
+        case 'UPSERT_ACADEMY_ATTENDANCE': {
+            const targetIdStr = String(p.studentId);
+            const rec = (academyAttendance || []).find(a =>
+                a && a.date === p.date && String(a.studentId) === targetIdStr && a.role !== 'coach'
+            );
+            if (rec) {
+                rec.status = p.status;
+                rec.markedBy = p.markedBy;
+                rec.coachId = p.coachId;
+                rec.markedAt = p.markedAt;
+            } else {
+                academyAttendance.push({
+                    date: p.date,
+                    studentId: p.studentId,
+                    status: p.status,
+                    markedBy: p.markedBy,
+                    coachId: p.coachId,
+                    markedAt: p.markedAt
+                });
+            }
+            if (p.markedBy) {
+                const st = (academyStudents || []).find(s => s && String(s.id) === targetIdStr);
+                if (st) st.assignedCoach = p.markedBy;
+            }
+            break;
+        }
+        case 'UPSERT_ACADEMY_COACH_ATTENDANCE': {
+            const coachIdStr = String(p.coachId);
+            const mobileStr = p.mobile ? String(p.mobile) : null;
+            const rec = (academyAttendance || []).find(a =>
+                a && a.date === p.date && (
+                    String(a.studentId) === coachIdStr ||
+                    String(a.coachId) === coachIdStr ||
+                    (mobileStr && (String(a.studentId) === mobileStr || String(a.coachId) === mobileStr))
+                )
+            );
+            if (rec) {
+                rec.status = p.status;
+                rec.role = 'coach';
+                rec.markedAt = p.markedAt;
+            } else {
+                academyAttendance.push({
+                    date: p.date,
+                    studentId: coachIdStr,
+                    status: p.status,
+                    role: 'coach',
+                    markedAt: p.markedAt
+                });
+            }
+            if (p.accountUpdate) {
+                const acc = (academyAccounts || []).find(a => a && a.id === p.accountUpdate.id);
+                if (acc) {
+                    acc.amount = p.accountUpdate.amount;
+                    acc.description = p.accountUpdate.description;
+                }
+            }
+            if (p.salaryUpdate) {
+                const sal = (coachSalaries || []).find(cs => cs && String(cs.coachId) === coachIdStr && cs.month === p.salaryUpdate.month);
+                if (sal) {
+                    sal.leaveDays = p.salaryUpdate.leaveDays;
+                    sal.netSalary = p.salaryUpdate.netSalary;
+                }
+            }
+            break;
+        }
+        case 'UPSERT_ACADEMY_PAYMENT': {
+            const targetIdStr = String(p.studentId);
+            const pay = (academyPayments || []).find(x => x && x.month === p.month && String(x.studentId) === targetIdStr);
+            if (pay) {
+                pay.amount = p.amount;
+                pay.paid = p.paid;
+                pay.status = p.status;
+                if (p.date !== undefined) pay.date = p.date;
+                if (p.history !== undefined) pay.history = p.history;
+                if (p.updatedAt) pay.updatedAt = p.updatedAt;
+            } else {
+                academyPayments.push({
+                    month: p.month,
+                    studentId: p.studentId,
+                    amount: p.amount,
+                    paid: p.paid,
+                    status: p.status,
+                    date: p.date,
+                    history: p.history,
+                    updatedAt: p.updatedAt
+                });
+            }
+            break;
+        }
+        case 'UPDATE_ACADEMY_REMARK': {
+            const st = (academyStudents || []).find(s => s && String(s.id) === String(p.studentId));
+            if (st) st.remarks = p.remarks;
+            break;
+        }
+        case 'UPDATE_COACH_REMARK': {
+            const coachIdStr = String(p.coachId);
+            const mobileStr = p.mobile ? String(p.mobile) : null;
+            (academyStudents || []).forEach(s => {
+                if (s && s.role === 'coach' && (String(s.id) === coachIdStr || String(s.contact) === coachIdStr || (mobileStr && String(s.contact) === mobileStr))) {
+                    s.remarks = p.remarks;
+                }
+            });
+            (coaches || []).forEach(c => {
+                if (c && (String(c.id) === coachIdStr || String(c.mobile) === coachIdStr || (mobileStr && String(c.mobile) === mobileStr))) {
+                    c.remarks = p.remarks;
+                }
+            });
+            break;
+        }
+    }
+}
+
+function renderActiveViewSafe() {
+    const activeView = document.querySelector('.view.active');
+    if (!activeView) return;
+    const activeEl = document.activeElement;
+    const isTyping = activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA');
+
+    if (!isTyping) {
+        const viewId = activeView.id.replace('view-', '');
+        if (viewId === 'admin-dashboard') renderAdminDashboard();
+        else if (viewId === 'admin-messages') renderAdminMessages();
+        else if (viewId === 'admin-approvals') renderPendingApprovals();
+        else if (viewId === 'admin-attendance') renderAdminAttendance();
+        else if (viewId === 'admin-players') renderPlayers();
+        else if (viewId === 'player-dashboard') renderPlayerDashboard();
+        else if (viewId === 'player-messages') renderPlayerChat();
+        else if (viewId === 'academy-admin') renderAcademyStudents();
+        else if (viewId === 'academy-attendance') renderAcademyAttendance();
+        else if (viewId === 'academy-coach-attendance') renderAcademyCoachAttendance();
+        else if (viewId === 'academy-coach-salaries') renderAcademyCoachSalaries();
+        else if (viewId === 'academy-payments') renderAcademyPayments();
+        else if (viewId === 'academy-reports') renderAcademyReports();
+        else if (viewId === 'academy-accounts') renderAcademyAccounts();
+        else if (viewId === 'academy-users') renderAcademyUsers();
+        else if (viewId === 'academy-categorise-list') renderAcademyCategoriseList();
+    }
+
+    if (document.getElementById('admin-chat-view') && document.getElementById('admin-chat-view').style.display === 'block') {
+        renderAdminChatThread();
+    }
+}
+
+async function queueSyncOp(action, payload, dedupKey) {
+    syncEpoch++;
+    const opId = generateSyncOpId();
+    const fullPayload = Object.assign({}, payload, { opId });
+    const op = {
+        opId,
+        seq: Date.now() + Math.random(),
+        dedupKey: dedupKey || opId,
+        action,
+        payload: fullPayload,
+        inFlight: false
+    };
+
+    // Coalesce any NOT-yet-in-flight queued op with the same dedupKey
+    if (dedupKey) {
+        const replacedOps = [];
+        pendingOpsQueue = pendingOpsQueue.filter(existing => {
+            if (!existing.inFlight && existing.dedupKey === dedupKey) {
+                replacedOps.push(existing.opId);
+                return false;
+            }
+            return true;
+        });
+        for (const oldId of replacedOps) {
+            idbDeleteOutboxOp(oldId);
+        }
+    }
+
+    pendingOpsQueue.push(op);
+    await idbPutOutboxOp(op);
+    await saveLocalSnapshot();
+    updateSyncBadgeUI();
+
+    if (navigator.onLine) {
+        flushOutbox();
+    }
+}
+
+async function fetchServerAndRefresh(allowRender = true) {
+    if (pendingOpsQueue.length > 0 || isFlushingOutbox || inFlightDirectSaves > 0) return false;
+    const pollEpoch = syncEpoch;
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 12000) : null;
     try {
+        const response = await fetch('/api/data', controller ? { signal: controller.signal } : undefined);
+        if (!response.ok) return false;
+        const data = await response.json();
+
+        // Discard if a local mutation happened while this fetch was in flight
+        if (syncEpoch !== pollEpoch || pendingOpsQueue.length > 0 || isFlushingOutbox || inFlightDirectSaves > 0) {
+            return false;
+        }
+
+        applyDataToGlobals(data);
+        if (typeof sanitizeAcademyData === 'function') sanitizeAcademyData(false);
+        await saveLocalSnapshot();
+        updateSyncBadgeUI('synced');
+        if (allowRender && currentRole) {
+            renderActiveViewSafe();
+        }
+        return true;
+    } catch (e) {
+        if (!navigator.onLine) updateSyncBadgeUI('offline');
+        return false;
+    } finally {
+        if (timer) clearTimeout(timer);
+    }
+}
+
+async function flushOutbox() {
+    if (isFlushingOutbox || pendingOpsQueue.length === 0) return;
+    if (!navigator.onLine) {
+        updateSyncBadgeUI('offline');
+        return;
+    }
+
+    isFlushingOutbox = true;
+    updateSyncBadgeUI('syncing');
+    let syncedAny = false;
+
+    try {
+        while (pendingOpsQueue.length > 0) {
+            if (!navigator.onLine) {
+                updateSyncBadgeUI('offline');
+                break;
+            }
+            const op = pendingOpsQueue[0];
+            op.inFlight = true;
+
+            const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+            const timer = controller ? setTimeout(() => controller.abort(), 12000) : null;
+            try {
+                const res = await fetch('/api/sync', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ action: op.action, payload: op.payload, lightweight: true }),
+                    signal: controller ? controller.signal : undefined
+                });
+                if (timer) clearTimeout(timer);
+
+                if (!res.ok) {
+                    op.inFlight = false;
+                    // On 4xx permanent error (e.g. bad payload), drop; on 5xx, keep and retry
+                    if (res.status >= 400 && res.status < 500) {
+                        pendingOpsQueue.shift();
+                        await idbDeleteOutboxOp(op.opId);
+                        continue;
+                    }
+                    updateSyncBadgeUI('pending');
+                    break;
+                }
+
+                // Success: remove from queue
+                pendingOpsQueue.shift();
+                await idbDeleteOutboxOp(op.opId);
+                syncedAny = true;
+                updateSyncBadgeUI(pendingOpsQueue.length > 0 ? 'syncing' : 'synced');
+            } catch (err) {
+                if (timer) clearTimeout(timer);
+                op.inFlight = false;
+                updateSyncBadgeUI(navigator.onLine ? 'pending' : 'offline');
+                break;
+            }
+        }
+    } finally {
+        isFlushingOutbox = false;
+        updateSyncBadgeUI();
+    }
+
+    if (syncedAny && pendingOpsQueue.length === 0) {
+        await fetchServerAndRefresh(true);
+    }
+}
+
+async function manualSyncNow() {
+    if (!navigator.onLine) {
+        updateSyncBadgeUI('offline');
+        return;
+    }
+    if (pendingOpsQueue.length > 0) {
+        await flushOutbox();
+    } else {
+        updateSyncBadgeUI('syncing');
+        await fetchServerAndRefresh(true);
+    }
+}
+
+async function initData() {
+    // 1. Hydrate from IndexedDB cache & pending outbox first (instant offline resilience)
+    try {
+        const [cachedSnapshot, storedOutbox] = await Promise.all([idbGetSnapshot(), idbGetAllOutbox()]);
+        if (cachedSnapshot) {
+            applyDataToGlobals(cachedSnapshot);
+        }
+        if (Array.isArray(storedOutbox) && storedOutbox.length > 0) {
+            pendingOpsQueue = storedOutbox;
+            pendingOpsQueue.forEach(op => applyQueuedOpLocally(op));
+        }
+        updateSyncBadgeUI();
+    } catch (e) {
+        console.error('Offline cache load warning:', e);
+    }
+
+    // 2. If there are queued offline changes, flush them to server before pulling server state
+    if (pendingOpsQueue.length > 0 && navigator.onLine) {
+        await flushOutbox();
+    }
+
+    // 3. Fetch latest data from backend
+    try {
+        const startEpoch = syncEpoch;
         const response = await fetch('/api/data');
         if (response.ok) {
             const data = await response.json();
-            
+
+            if (pendingOpsQueue.length > 0 || syncEpoch !== startEpoch) {
+                // Keep queued local changes layered cleanly over fetched server state
+                applyDataToGlobals(data);
+                pendingOpsQueue.forEach(op => applyQueuedOpLocally(op));
+                await saveLocalSnapshot();
+                updateSyncBadgeUI();
+                initDataDone = true;
+                if (currentRole) renderActiveViewSafe();
+                return;
+            }
+
             players = data.players && data.players.length ? data.players : [
                 { id: 1, name: "Marcus Rashford", number: 10, email: "marcus@mufc.com", password: "password", dob: "1997-10-31" },
                 { id: 2, name: "Bruno Fernandes", number: 8, email: "bruno@mufc.com", password: "password", dob: "1994-09-08" }
@@ -61,7 +581,7 @@ async function initData() {
             academyAccounts = data.academyAccounts || [];
             coachSalaries = data.coachSalaries || [];
             closedAccountMonths = data.closedAccountMonths || [];
-            
+
             academyAdmins = data.academyAdmins && data.academyAdmins.length ? data.academyAdmins : [
                 { username: 'pmnoushu010', password: 'Shanumon@12345$$', type: 'super' },
                 { username: 'mufcacademy', password: 'admin@12345', type: 'main' },
@@ -71,7 +591,7 @@ async function initData() {
 
             let needSave = false;
             if (!data.players || !data.players.length) needSave = true;
-            
+
             // Rename existing admin if needed
             let oldAdmin = academyAdmins.find(a => a.username === 'pmnoushu010@gmail.com');
             if (oldAdmin) {
@@ -85,7 +605,7 @@ async function initData() {
                 pmnoushuAdmin.password = 'Shanumon@12345$$';
                 needSave = true;
             }
-            
+
             // Ensure the new super admin is added even if data was loaded from backend
             if (!academyAdmins.some(a => a.username === 'shanu410')) {
                 academyAdmins.push({ username: 'shanu410', password: 'MUFC@difa03', type: 'super' });
@@ -97,25 +617,37 @@ async function initData() {
                 needSave = true;
             }
 
+            await saveLocalSnapshot();
             if (needSave) {
                 saveData();
             }
+            updateSyncBadgeUI('synced');
         }
     } catch (e) {
         console.error("Failed to load data from backend:", e);
         if (window.location.protocol === 'file:') {
             alert("Warning: You opened this app directly from a file (index.html). The data you added cannot be loaded or saved this way.\n\nPlease run 'start_server.bat' and open http://localhost:3000 in your browser to see your data.");
-        } else {
+        } else if (!academyStudents.length && !academyAdmins.length) {
             alert("Warning: Could not connect to the server to load data. Please ensure 'start_server.bat' is running.");
+        } else {
+            updateSyncBadgeUI(navigator.onLine ? 'pending' : 'offline');
         }
+    } finally {
+        initDataDone = true;
+        if (currentRole) renderActiveViewSafe();
     }
 }
 
 initData();
 
 function saveData() {
+    syncEpoch++;
+    inFlightDirectSaves++;
+    updateSyncBadgeUI('syncing');
+    saveLocalSnapshot();
+
     const dataToSave = {
-        players, pendingUsers, messages, matches, practiceSession, 
+        players, pendingUsers, messages, matches, practiceSession,
         attendance, academyStudents, academyAttendance, academyPayments, coaches, academyAccounts, academyAdmins, coachSalaries,
         closedAccountMonths
     };
@@ -123,77 +655,57 @@ function saveData() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(dataToSave)
+    }).then((res) => {
+        if (!res.ok) throw new Error('HTTP ' + res.status);
     }).catch(e => {
         console.error("Failed to save data:", e);
-        alert("Failed to save data. Please make sure 'start_server.bat' is running.");
+        if (navigator.onLine) {
+            alert("Failed to save data. Please make sure 'start_server.bat' is running.");
+        }
+    }).finally(() => {
+        inFlightDirectSaves = Math.max(0, inFlightDirectSaves - 1);
+        updateSyncBadgeUI();
     });
 }
 
-// Real-time syncing for multiple concurrent users
-setInterval(async () => {
-    if (!currentRole) return; // Don't poll if not logged in
-    try {
-        const response = await fetch('/api/data');
-        if (response.ok) {
-            const data = await response.json();
-            
-            // Only update globals if data exists to prevent overwriting with empty
-            if(data.players) players = data.players;
-            if(data.pendingUsers) pendingUsers = data.pendingUsers;
-            if(data.messages) messages = data.messages;
-            if(data.matches) matches = data.matches;
-            if(data.practiceSession) practiceSession = data.practiceSession;
-            if(data.attendance) attendance = data.attendance;
-            if(data.academyStudents) {
-                academyStudents = data.academyStudents;
-                refreshAllStudentAges();
-            }
-            if(data.academyAttendance) academyAttendance = data.academyAttendance;
-            if(data.academyPayments) academyPayments = data.academyPayments;
-            if(data.coaches) coaches = data.coaches;
-            if(data.academyAccounts) academyAccounts = data.academyAccounts;
-            if(data.academyAdmins) academyAdmins = data.academyAdmins;
-            if(data.coachSalaries) coachSalaries = data.coachSalaries;
-            if(data.closedAccountMonths) closedAccountMonths = data.closedAccountMonths;
-
-            sanitizeAcademyData(false);
-
-            // Re-render current active view to show changes from other users
-            const activeView = document.querySelector('.view.active');
-            if (activeView) {
-                // Prevent re-rendering if the user is currently typing in an input or textarea
-                const activeEl = document.activeElement;
-                const isTyping = activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA');
-                
-                if (!isTyping) {
-                    const viewId = activeView.id.replace('view-', '');
-                    if(viewId === 'admin-dashboard') renderAdminDashboard();
-                    else if(viewId === 'admin-messages') renderAdminMessages();
-                    else if(viewId === 'admin-approvals') renderPendingApprovals();
-                    else if(viewId === 'admin-attendance') renderAdminAttendance();
-                    else if(viewId === 'admin-players') renderPlayers();
-                    else if(viewId === 'player-dashboard') renderPlayerDashboard();
-                    else if(viewId === 'player-messages') renderPlayerChat();
-                    else if(viewId === 'academy-admin') renderAcademyStudents();
-                    else if(viewId === 'academy-attendance') renderAcademyAttendance();
-                    else if(viewId === 'academy-coach-attendance') renderAcademyCoachAttendance();
-                    else if(viewId === 'academy-coach-salaries') renderAcademyCoachSalaries();
-                    else if(viewId === 'academy-payments') renderAcademyPayments();
-                    else if(viewId === 'academy-reports') renderAcademyReports();
-                    else if(viewId === 'academy-accounts') renderAcademyAccounts();
-                    else if(viewId === 'academy-users') renderAcademyUsers();
-                    else if(viewId === 'academy-categorise-list') renderAcademyCategoriseList();
-                }
-                
-                // Also update chat if open
-                if (document.getElementById('admin-chat-view') && document.getElementById('admin-chat-view').style.display === 'block') {
-                    renderAdminChatThread();
-                }
-            }
-        }
-    } catch (e) {
-        console.error("Polling failed:", e);
+// Auto-sync triggers on connectivity & tab focus
+window.addEventListener('online', () => {
+    updateSyncBadgeUI();
+    flushOutbox();
+});
+window.addEventListener('offline', () => {
+    updateSyncBadgeUI('offline');
+});
+document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && navigator.onLine) {
+        if (pendingOpsQueue.length > 0) flushOutbox();
+        else if (currentRole) fetchServerAndRefresh(true);
     }
+});
+window.addEventListener('focus', () => {
+    if (navigator.onLine && pendingOpsQueue.length > 0) {
+        flushOutbox();
+    }
+});
+
+// Real-time syncing & background retry loop
+setInterval(async () => {
+    if (pendingOpsQueue.length > 0) {
+        if (navigator.onLine) {
+            await flushOutbox();
+        } else {
+            updateSyncBadgeUI('offline');
+        }
+        return; // Never overwrite local unsynced changes from server poll
+    }
+
+    if (!currentRole || !initDataDone || isFlushingOutbox || inFlightDirectSaves > 0) return;
+    if (!navigator.onLine) {
+        updateSyncBadgeUI('offline');
+        return;
+    }
+
+    await fetchServerAndRefresh(true);
 }, 5000);
 
 // UI Screen Management
@@ -2658,14 +3170,16 @@ function renderAcademyAttendance() {
         const monthStr = dateStr.substring(0, 7);
         const payment = getAcademyPaymentForMonth(monthStr, student.id);
         const isPaid = payment && payment.status === 'Paid';
-        const hasAttended = academyAttendance.some(a => a.studentId === student.id && a.date.startsWith(monthStr) && a.status === 'Present');
+        const hasAttended = academyAttendance.some(a => String(a.studentId) === String(student.id) && a.date && a.date.startsWith(monthStr) && a.status === 'Present');
         
         // When attendance only, hide payment indicator colors and paid checkmarks
         const nameColor = isAttendanceOnly 
             ? (student.gender === 'Female' ? '#ec4899' : '#fff')
             : (hasAttended ? (isPaid ? '#10b981' : '#ef4444') : (student.gender === 'Female' ? '#ec4899' : '#fff'));
         const paidCheckmark = (!isAttendanceOnly && isPaid) ? '<i class="fa-solid fa-circle-check" style="font-size: 0.95rem; color: #10b981; margin-left: 6px;"></i>' : '';
-        const amount = payment ? payment.amount || payment.paid || '' : '';
+        const sidKey = String(student.id);
+        const savedAmount = payment ? payment.amount || payment.paid || '' : '';
+        const amount = (!isPaid && pendingFeeInputs[sidKey] !== undefined) ? pendingFeeInputs[sidKey] : savedAmount;
         
         const initial = student.name ? student.name.trim().charAt(0).toUpperCase() : 'S';
         const avatarStyle = student.pic 
@@ -2740,6 +3254,7 @@ function markAcademyCoachAttendance(coachId, dateStr, status) {
         ? getAllCoaches().find(c => String(c.id) === coachIdStr || String(c.mobile) === coachIdStr)
         : null;
     const mobileStr = coachObj && coachObj.mobile ? String(coachObj.mobile) : null;
+    const markedAt = new Date().toISOString();
     
     let record = (academyAttendance || []).find(a => 
         a.date === dateStr && (
@@ -2751,35 +3266,49 @@ function markAcademyCoachAttendance(coachId, dateStr, status) {
     if(record) {
         record.status = status;
         record.role = 'coach';
+        record.markedAt = markedAt;
     } else {
-        academyAttendance.push({ date: dateStr, studentId: coachIdStr, status: status, role: 'coach' });
+        academyAttendance.push({ date: dateStr, studentId: coachIdStr, status: status, role: 'coach', markedAt });
     }
     
     // Auto-update accounts entry if coach salary was already recorded for this month
     const monthStr = dateStr.substring(0, 7);
     const expectedAccId = `acc_csal_${coachIdStr}_${monthStr}`;
     const accEntry = (academyAccounts || []).find(a => a.id === expectedAccId);
+    let accountUpdate = null;
     if (accEntry) {
         const coachTarget = coachObj || getAllCoaches().find(c => String(c.id) === coachIdStr);
         if (coachTarget) {
             const calc = calculateCoachSalaryDetails(coachTarget, monthStr);
             accEntry.amount = calc.netSalary;
             accEntry.description = `Coach Salary: ${coachTarget.name} (${monthStr}) [${calc.presentCount}/${calc.totalWorkingDays} days, ${calc.leaveDays} leave]`;
+            accountUpdate = { id: expectedAccId, amount: accEntry.amount, description: accEntry.description };
         }
     }
 
     // Keep coachSalaries record up to date as well
     const salRec = (coachSalaries || []).find(cs => String(cs.coachId) === coachIdStr && cs.month === monthStr);
+    let salaryUpdate = null;
     if (salRec) {
         const coachTarget = coachObj || getAllCoaches().find(c => String(c.id) === coachIdStr);
         if (coachTarget) {
             const calc = calculateCoachSalaryDetails(coachTarget, monthStr);
             salRec.leaveDays = calc.leaveDays;
             salRec.netSalary = calc.netSalary;
+            salaryUpdate = { month: monthStr, leaveDays: salRec.leaveDays, netSalary: salRec.netSalary };
         }
     }
 
-    saveData();
+    queueSyncOp('UPSERT_ACADEMY_COACH_ATTENDANCE', {
+        date: dateStr,
+        coachId: coachIdStr,
+        mobile: mobileStr,
+        status,
+        markedAt,
+        accountUpdate,
+        salaryUpdate
+    }, `coach_att:${dateStr}:${coachIdStr}`);
+
     renderAcademyCoachAttendance();
     const salView = document.getElementById('view-academy-coach-salaries');
     if (salView && salView.classList.contains('active')) {
@@ -2793,17 +3322,26 @@ function markAcademyCoachAttendance(coachId, dateStr, status) {
 
 function updateAcademyCoachRemark(coachId, value) {
     const coachIdStr = String(coachId);
+    const coachObj = (typeof getAllCoaches === 'function') 
+        ? getAllCoaches().find(c => String(c.id) === coachIdStr || String(c.mobile) === coachIdStr)
+        : null;
+    const mobileStr = coachObj && coachObj.mobile ? String(coachObj.mobile) : null;
+
     (academyStudents || []).forEach(s => {
-        if (s.role === 'coach' && (String(s.id) === coachIdStr || String(s.contact) === coachIdStr)) {
+        if (s.role === 'coach' && (String(s.id) === coachIdStr || String(s.contact) === coachIdStr || (mobileStr && String(s.contact) === mobileStr))) {
             s.remarks = value;
         }
     });
     (coaches || []).forEach(c => {
-        if (String(c.id) === coachIdStr || String(c.mobile) === coachIdStr) {
+        if (String(c.id) === coachIdStr || String(c.mobile) === coachIdStr || (mobileStr && String(c.mobile) === mobileStr)) {
             c.remarks = value;
         }
     });
-    saveData();
+    queueSyncOp('UPDATE_COACH_REMARK', {
+        coachId: coachIdStr,
+        mobile: mobileStr,
+        remarks: value
+    }, `coach_rem:${coachIdStr}`);
 }
 
 function renderAcademyCoachAttendance() {
@@ -3555,12 +4093,14 @@ function markAcademyAttendance(studentId, dateStr, status) {
         coachId = currentUser.id;
     }
 
-    let record = academyAttendance.find(a => a.date === dateStr && a.studentId === studentId);
+    const sidStr = String(studentId);
+    const markedAt = new Date().toISOString();
+    let record = academyAttendance.find(a => a.date === dateStr && String(a.studentId) === sidStr && a.role !== 'coach');
     if(record) {
         record.status = status;
         record.markedBy = coachName;
         record.coachId = coachId;
-        record.markedAt = new Date().toISOString();
+        record.markedAt = markedAt;
     } else {
         academyAttendance.push({ 
             date: dateStr, 
@@ -3568,17 +4108,25 @@ function markAcademyAttendance(studentId, dateStr, status) {
             status: status,
             markedBy: coachName,
             coachId: coachId,
-            markedAt: new Date().toISOString()
+            markedAt: markedAt
         });
     }
     
     // Also record practicing coach on the student object
-    const student = (academyStudents || []).find(s => s.id === studentId);
+    const student = (academyStudents || []).find(s => String(s.id) === sidStr);
     if (student) {
         student.assignedCoach = coachName;
     }
 
-    saveData();
+    queueSyncOp('UPSERT_ACADEMY_ATTENDANCE', {
+        date: dateStr,
+        studentId: student ? student.id : studentId,
+        status: status,
+        markedBy: coachName,
+        coachId: coachId,
+        markedAt: markedAt
+    }, `att:${dateStr}:${sidStr}`);
+
     renderAcademyAttendance();
     
     const catView = document.getElementById('view-academy-categorise-list');
@@ -4165,7 +4713,8 @@ async function exportCategoriseListToExcel() {
 // ================= ACADEMY PAYMENTS LOGIC =================
 
 function getAcademyPaymentForMonth(monthStr, studentId) {
-    return academyPayments.find(p => p.month === monthStr && p.studentId === studentId);
+    const sidStr = String(studentId);
+    return academyPayments.find(p => p.month === monthStr && String(p.studentId) === sidStr);
 }
 
 function getPaymentReceivedDate(payment, studentId, monthStr) {
@@ -4177,7 +4726,8 @@ function getPaymentReceivedDate(payment, studentId, monthStr) {
         if (lastEntry && lastEntry.date) return lastEntry.date;
     }
     // Fallback: Check attendance records for that student in that month
-    const attRecord = academyAttendance.find(a => a.studentId === studentId && a.date && a.date.startsWith(monthStr) && a.status === 'Present');
+    const sidStr = String(studentId);
+    const attRecord = academyAttendance.find(a => String(a.studentId) === sidStr && a.date && a.date.startsWith(monthStr) && a.status === 'Present');
     if (attRecord && attRecord.date) return attRecord.date;
     return null;
 }
@@ -4479,25 +5029,39 @@ function renderAcademyPayments() {
 function updateFeeAmount(studentId, monthStr, amountVal) {
     let payment = getAcademyPaymentForMonth(monthStr, studentId);
     const amount = parseFloat(amountVal);
+    const updatedAt = new Date().toISOString();
     
     if(payment) {
         payment.amount = amount;
         payment.paid = amount;
+        payment.updatedAt = updatedAt;
     } else {
-        academyPayments.push({
+        payment = {
             month: monthStr,
             studentId: studentId,
             amount: amount,
             paid: amount,
-            status: 'Unpaid'
-        });
+            status: 'Unpaid',
+            updatedAt
+        };
+        academyPayments.push(payment);
     }
-    saveData();
+    queueSyncOp('UPSERT_ACADEMY_PAYMENT', {
+        month: monthStr,
+        studentId: payment.studentId,
+        amount: payment.amount,
+        paid: payment.paid,
+        status: payment.status,
+        date: payment.date,
+        history: payment.history,
+        updatedAt
+    }, `pay:${monthStr}:${String(studentId)}`);
 }
 
 function togglePaymentStatus(studentId, monthStr) {
     let payment = getAcademyPaymentForMonth(monthStr, studentId);
     const exactDate = new Date().toISOString().split('T')[0];
+    const updatedAt = new Date().toISOString();
     
     if(payment) {
         payment.status = payment.status === 'Paid' ? 'Unpaid' : 'Paid';
@@ -4506,17 +5070,29 @@ function togglePaymentStatus(studentId, monthStr) {
         } else {
             payment.date = null;
         }
+        payment.updatedAt = updatedAt;
     } else {
-        academyPayments.push({
+        payment = {
             month: monthStr,
             studentId: studentId,
             amount: 0,
             paid: 0,
             status: 'Paid',
-            date: exactDate
-        });
+            date: exactDate,
+            updatedAt
+        };
+        academyPayments.push(payment);
     }
-    saveData();
+    queueSyncOp('UPSERT_ACADEMY_PAYMENT', {
+        month: monthStr,
+        studentId: payment.studentId,
+        amount: payment.amount,
+        paid: payment.paid,
+        status: payment.status,
+        date: payment.date,
+        history: payment.history,
+        updatedAt
+    }, `pay:${monthStr}:${String(studentId)}`);
     renderAcademyPayments();
     if(document.getElementById('view-academy-accounts').classList.contains('active')) renderAcademyAccounts();
 }
@@ -4524,25 +5100,54 @@ function togglePaymentStatus(studentId, monthStr) {
 function handleFeeInput(inputElem, studentId, monthStr) {
     const val = parseFloat(inputElem.value);
     const amount = isNaN(val) ? 0 : val;
+    const sidKey = String(studentId);
     let payment = getAcademyPaymentForMonth(monthStr, studentId);
     let isPaid = payment && payment.status === 'Paid';
     
     const datePicker = document.getElementById('academy-attendance-date');
     const exactDate = datePicker && datePicker.value ? datePicker.value : new Date().toISOString().split('T')[0];
+    const updatedAt = new Date().toISOString();
     
+    if (!isPaid) {
+        if (inputElem.value !== '') pendingFeeInputs[sidKey] = inputElem.value;
+        else delete pendingFeeInputs[sidKey];
+    }
+
     if (isPaid && amount <= 0) {
+        delete pendingFeeInputs[sidKey];
         payment.status = 'Unpaid';
         payment.amount = 0;
         payment.paid = 0;
         payment.history = [];
+        payment.updatedAt = updatedAt;
         isPaid = false;
-        saveData();
+        queueSyncOp('UPSERT_ACADEMY_PAYMENT', {
+            month: monthStr,
+            studentId: payment.studentId,
+            amount: payment.amount,
+            paid: payment.paid,
+            status: payment.status,
+            date: payment.date,
+            history: payment.history,
+            updatedAt
+        }, `pay:${monthStr}:${sidKey}`);
         if(document.getElementById('view-academy-accounts').classList.contains('active')) renderAcademyAccounts();
     } else if (isPaid && amount > 0) {
+        delete pendingFeeInputs[sidKey];
         payment.amount = amount;
         payment.paid = amount;
         payment.history = [{ date: payment.date || exactDate, amount: amount }];
-        saveData();
+        payment.updatedAt = updatedAt;
+        queueSyncOp('UPSERT_ACADEMY_PAYMENT', {
+            month: monthStr,
+            studentId: payment.studentId,
+            amount: payment.amount,
+            paid: payment.paid,
+            status: payment.status,
+            date: payment.date,
+            history: payment.history,
+            updatedAt
+        }, `pay:${monthStr}:${sidKey}`);
         if(document.getElementById('view-academy-accounts').classList.contains('active')) renderAcademyAccounts();
     }
     
@@ -4589,8 +5194,12 @@ function togglePaymentStatusFromAttendance(studentId, monthStr) {
     
     if (amount <= 0) return;
     
+    const sidKey = String(studentId);
+    delete pendingFeeInputs[sidKey];
+
     const datePicker = document.getElementById('academy-attendance-date');
     const exactDate = datePicker && datePicker.value ? datePicker.value : new Date().toISOString().split('T')[0];
+    const updatedAt = new Date().toISOString();
     
     let payment = getAcademyPaymentForMonth(monthStr, studentId);
     if(payment) {
@@ -4599,18 +5208,30 @@ function togglePaymentStatusFromAttendance(studentId, monthStr) {
         payment.paid = amount;
         payment.date = exactDate;
         payment.history = [{ date: exactDate, amount: amount }];
+        payment.updatedAt = updatedAt;
     } else {
-        academyPayments.push({
+        payment = {
             month: monthStr,
             studentId: studentId,
             amount: amount,
             paid: amount,
             status: 'Paid',
             date: exactDate,
-            history: [{ date: exactDate, amount: amount }]
-        });
+            history: [{ date: exactDate, amount: amount }],
+            updatedAt
+        };
+        academyPayments.push(payment);
     }
-    saveData();
+    queueSyncOp('UPSERT_ACADEMY_PAYMENT', {
+        month: monthStr,
+        studentId: payment.studentId,
+        amount: payment.amount,
+        paid: payment.paid,
+        status: payment.status,
+        date: payment.date,
+        history: payment.history,
+        updatedAt
+    }, `pay:${monthStr}:${sidKey}`);
     renderAcademyAttendance();
     if(document.getElementById('view-academy-accounts').classList.contains('active')) renderAcademyAccounts();
     if(document.getElementById('view-academy-payments').classList.contains('active')) renderAcademyPayments();
@@ -4620,18 +5241,23 @@ function payOutstanding(studentId, monthStr, outstandingAmount) {
     if (!confirm(`Confirm paying outstanding balance of ${outstandingAmount} SAR?`)) return;
     
     const exactDate = new Date().toISOString().split('T')[0];
+    const updatedAt = new Date().toISOString();
+    const sidKey = String(studentId);
+    delete pendingFeeInputs[sidKey];
     
     let payment = getAcademyPaymentForMonth(monthStr, studentId);
     if (!payment) {
-        academyPayments.push({
+        payment = {
             month: monthStr,
             studentId: studentId,
             amount: outstandingAmount,
             paid: outstandingAmount,
             status: 'Paid',
             date: exactDate,
-            history: [{ date: exactDate, amount: outstandingAmount }]
-        });
+            history: [{ date: exactDate, amount: outstandingAmount }],
+            updatedAt
+        };
+        academyPayments.push(payment);
     } else {
         const currentAmount = parseFloat(payment.amount) || parseFloat(payment.paid) || 0;
         const newTotal = currentAmount + outstandingAmount;
@@ -4641,9 +5267,19 @@ function payOutstanding(studentId, monthStr, outstandingAmount) {
         payment.date = exactDate;
         if (!payment.history) payment.history = [];
         payment.history.push({ date: exactDate, amount: outstandingAmount });
+        payment.updatedAt = updatedAt;
     }
     
-    saveData();
+    queueSyncOp('UPSERT_ACADEMY_PAYMENT', {
+        month: monthStr,
+        studentId: payment.studentId,
+        amount: payment.amount,
+        paid: payment.paid,
+        status: payment.status,
+        date: payment.date,
+        history: payment.history,
+        updatedAt
+    }, `pay:${monthStr}:${sidKey}`);
     renderAcademyPayments();
     
     if(document.getElementById('view-academy-attendance').classList.contains('active')) renderAcademyAttendance();
@@ -4651,10 +5287,15 @@ function payOutstanding(studentId, monthStr, outstandingAmount) {
 }
 
 function updateAcademyRemark(studentId, value) {
-    const student = academyStudents.find(s => s.id === studentId);
+    const sidKey = String(studentId);
+    const student = academyStudents.find(s => String(s.id) === sidKey);
     if (student) {
         student.remarks = value;
-        saveData();
+        queueSyncOp('UPDATE_ACADEMY_REMARK', {
+            studentId: student.id,
+            remarks: value,
+            updatedAt: new Date().toISOString()
+        }, `rem:${sidKey}`);
     }
 }
 
