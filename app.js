@@ -6185,6 +6185,30 @@ function getMonthsForPnlPeriod() {
 
 let lastPnlData = [];
 
+function getCoachIdentifierSet() {
+    const coachIdSet = new Set();
+    const allCoachesList = typeof getAllCoaches === 'function' ? getAllCoaches() : [];
+    allCoachesList.forEach(c => {
+        if (c.id) coachIdSet.add(String(c.id).trim().toLowerCase());
+        if (c.mobile) coachIdSet.add(String(c.mobile).trim().toLowerCase());
+    });
+    (academyStudents || []).forEach(s => {
+        if (s && s.role === 'coach') {
+            if (s.id) coachIdSet.add(String(s.id).trim().toLowerCase());
+            if (s.contact) coachIdSet.add(String(s.contact).trim().toLowerCase());
+            if (s.mobile) coachIdSet.add(String(s.mobile).trim().toLowerCase());
+        }
+    });
+    return coachIdSet;
+}
+
+function isCoachAttendanceRecord(record, coachIdSet = getCoachIdentifierSet()) {
+    if (!record) return false;
+    if (record.role === 'coach') return true;
+    const sid = String(record.studentId || '').trim().toLowerCase();
+    return sid !== '' && coachIdSet.has(sid);
+}
+
 function renderPnL() {
     const months = getMonthsForPnlPeriod();
     if (months.length === 0) return alert("Please select a valid period.");
@@ -6192,6 +6216,7 @@ function renderPnL() {
     let totalIncome = 0;
     let totalExpense = 0;
     let totalReceivable = 0;
+    const coachIdSet = getCoachIdentifierSet();
     
     let breakdownHTML = '';
     lastPnlData = [];
@@ -6201,10 +6226,10 @@ function renderPnL() {
         let feeIncomeForMonth = 0;
         let receivableForMonth = 0;
         
-        // Find students who attended this month
+        // Find students who attended this month (exclude coaches — coaches do not pay student fees)
         let attendedStudents = new Set();
         academyAttendance.forEach(a => {
-            if (a.date.startsWith(monthStr) && a.status === 'Present') {
+            if (a.date && a.date.startsWith(monthStr) && a.status === 'Present' && !isCoachAttendanceRecord(a, coachIdSet)) {
                 attendedStudents.add(a.studentId);
             }
         });
@@ -6500,24 +6525,7 @@ function renderAcademyDashboard() {
 
     // 2. Calculate Attendance for Selected Month (Separated for Students and Coaches)
     const allCoachesList = typeof getAllCoaches === 'function' ? getAllCoaches() : [];
-    const coachIdSet = new Set();
-    allCoachesList.forEach(c => {
-        if (c.id) coachIdSet.add(String(c.id).trim().toLowerCase());
-        if (c.mobile) coachIdSet.add(String(c.mobile).trim().toLowerCase());
-    });
-    (academyStudents || []).forEach(s => {
-        if (s.role === 'coach') {
-            if (s.id) coachIdSet.add(String(s.id).trim().toLowerCase());
-            if (s.contact) coachIdSet.add(String(s.contact).trim().toLowerCase());
-            if (s.mobile) coachIdSet.add(String(s.mobile).trim().toLowerCase());
-        }
-    });
-
-    const isCoachAttendanceRecord = (a) => {
-        if (a.role === 'coach') return true;
-        const sid = String(a.studentId || '').trim().toLowerCase();
-        return coachIdSet.has(sid);
-    };
+    const coachIdSet = getCoachIdentifierSet();
 
     const activeStudentIds = new Set(
         academyStudents
@@ -6538,7 +6546,7 @@ function renderAcademyDashboard() {
             const sid = String(a.studentId || '').trim();
             const sidLower = sid.toLowerCase();
 
-            if (isCoachAttendanceRecord(a)) {
+            if (isCoachAttendanceRecord(a, coachIdSet)) {
                 allAttDatesSet.add(a.date);
                 coachDateStats[a.date] = (coachDateStats[a.date] || 0) + 1;
                 monthCoachPresentCount++;
