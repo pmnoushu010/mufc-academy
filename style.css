@@ -530,6 +530,10 @@ main::-webkit-scrollbar { display: none; }
         font-size: 1.2rem;
         margin: 0;
     }
+
+    .sidebar-powered-by {
+        display: none;
+    }
     
     #main-app-container {
         height: 100vh;
@@ -1583,6 +1587,35 @@ input[type="number"] {
         font-size: 0.72rem;
         gap: 5px;
     }
+}
+
+.powered-by-footer {
+    margin-top: 22px;
+    padding-top: 14px;
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
+    text-align: center;
+    font-size: 0.84rem;
+    color: var(--text-muted);
+    letter-spacing: 0.02em;
+}
+.powered-by-footer strong {
+    color: #e2e8f0;
+    font-weight: 600;
+}
+.powered-by-main {
+    margin-top: 28px;
+    padding-bottom: 8px;
+}
+.sidebar-powered-by {
+    margin-top: 12px;
+    text-align: center;
+    font-size: 0.76rem;
+    color: var(--text-muted);
+    line-height: 1.35;
+}
+.sidebar-powered-by strong {
+    color: #e2e8f0;
+    font-weight: 600;
 }
 
 
